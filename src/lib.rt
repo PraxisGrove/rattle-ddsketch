@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-ddsketch`: Production-Grade Pure-Rattle Masson-Rim-Lee (`VLDB 2019`) `DDSketch`
+//! Relative-Error Quantile Sketch.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Provable relative accuracy $\alpha \in (0, 1)$ (`|q_est - q_true| <= alpha * |q_true|`) across
+//!   arbitrary multi-order-of-magnitude dynamic ranges without knowing `[min, max]` upfront
+//! - Tracks positive, near-zero, and negative values symmetrically (`pos_bins`, `zero_count`, `neg_bins`)
+//! - Bounded `max_bins` memory footprint via lowest-magnitude bin collapsing
+//! - Exact associative & commutative `merge` for distributed shard rollup + compact binary wire codec.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+use std::vec::Vec;
+
+const DDS_MAGIC: [u8; 4] = *b"DDS1";
+const DEFAULT_MIN_TRACKABLE: f64 = 1e-9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DDSketchError {
+    InvalidRelativeAccuracy,
+    InvalidMaxBins,
+    NonFiniteSample,
+    InvalidQuantile,
+    MalformedWireBytes,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DDSketch {
+    alpha: f64,
+    gamma: f64,
+    inv_ln_gamma: f64,
+    min_trackable: f64,
+    max_bins: usize,
+    pos_bins: BTreeMap<i32, u64>,
+    neg_bins: BTreeMap<i32, u64>,
+    zero_count: u64,
+    count: u64,
+    min_val: f64,
+    max_val: f64,
+    sum_val: f64,
+}
+
+impl DDSketch {
+    /// Creates a `DDSketch` with relative error bound `alpha` (e.g. `0.01` = 1%) and bucket cap `max_bins` (e.g. `2048`).
+    pub fn new(alpha: f64, max_bins: usize) -> Result<Self, DDSketchError> {
+        if !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
+            return Err(DDSketchError::InvalidRelativeAccuracy);
+        }
+        if max_bins < 8 {
+            return Err(DDSketchError::InvalidMaxBins);
+        }
+        let gamma = (1.0 + alpha) / (1.0 - alpha);
+        let inv_ln_gamma = 1.0 / gamma.ln();
+        Ok(Self {
+            alpha,
+            gamma,
+            inv_ln_gamma,
+            min_trackable: DEFAULT_MIN_TRACKABLE,
+            max_bins,
+            pos_bins: BTreeMap::new(),
+            neg_bins: BTreeMap::new(),
+            zero_count: 0,
+            count: 0,
+            min_val: f64::INFINITY,
+            max_val: f64::NEG_INFINITY,
+            sum_val: 0.0,
+        })
+    }
+
+    pub fn relative_accuracy(&self) -> f64 {
+        self.alpha
+    }
+
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn min(&self) -> Option<f64> {
+        if self.count == 0 { None } else { Some(self.min_val) }
+    }
+
+    pub fn max(&self) -> Option<f64> {
+        if self.count == 0 { None } else { Some(self.max_val) }
+    }
+
+    pub fn mean(&self) -> Option<f64> {
+        if self.count == 0 {
+            None
+        } else {
+            Some(self.sum_val / (self.count as f64))
+        }
+    }
+
+    #[inline]
+    fn bucket_index(&self, abs_v: f64) -> i32 {
+        let raw = (abs_v.ln() * self.inv_ln_gamma).ceil();
+        raw.clamp((i32::MIN / 2) as f64, (i32::MAX / 2) as f64) as i32
+    }
+
+    #[inline]
+    fn bucket_value(&self, idx: i32) -> f64 {
+        // Harmonic midpoint `2 * gamma^i / (gamma + 1)` guarantees `|v - v_hat| <= alpha * v`!
+        (2.0 / (self.gamma + 1.0)) * ((idx as f64) * self.gamma.ln()).exp()
+    }
+
+    fn collapse_if_needed(bins: &mut BTreeMap<i32, u64>, max_bins: usize) {
+        while bins.len() > max_bins {
+            let (&k0, &c0) = bins.iter().next().unwrap();
+            bins.remove(&k0);
+            if let Some((&k1, _)) = bins.iter().next() {
+                *bins.entry(k1).or_insert(0) += c0;
+            } else {
+                bins.insert(k0, c0);
+                break;
+            }
+        }
+    }
+
+    /// Inserts `value` with multiplicity `weight` (`>= 1`).
+    pub fn insert_weighted(&mut self, value: f64, weight: u64) -> Result<(), DDSketchError> {
+        if !value.is_finite() {
+            return Err(DDSketchError::NonFiniteSample);
+        }
+        if weight == 0 {
+            return Ok(());
+        }
+        self.count = self.count.saturating_add(weight);
+        if value < self.min_val {
+            self.min_val = value;
+        }
+        if value > self.max_val {
+            self.max_val = value;
+        }
+        self.sum_val += value * (weight as f64);
+
+        if value > self.min_trackable {
+            let idx = self.bucket_index(value);
+            *self.pos_bins.entry(idx).or_insert(0) += weight;
+            Self::collapse_if_needed(&mut self.pos_bins, self.max_bins);
+        } else if value < -self.min_trackable {
+            let idx = self.bucket_index(-value);
+            *self.neg_bins.entry(idx).or_insert(0) += weight;
+            Self::collapse_if_needed(&mut self.neg_bins, self.max_bins);
+        } else {
+            self.zero_count = self.zero_count.saturating_add(weight);
+        }
+        Ok(())
+    }
+
+    pub fn insert(&mut self, value: f64) -> Result<(), DDSketchError> {
+        self.insert_weighted(value, 1)
+    }
+
+    /// Merges `other` (with matching relative accuracy `alpha`) into `self` in $O(\text{bins})$.
+    pub fn merge(&mut self, other: &DDSketch) -> Result<(), DDSketchError> {
+        if (self.alpha - other.alpha).abs() > 1e-12 {
+            return Err(DDSketchError::InvalidRelativeAccuracy);
+        }
+        if other.count == 0 {
+            return Ok(());
+        }
+        self.count = self.count.saturating_add(other.count);
+        self.zero_count = self.zero_count.saturating_add(other.zero_count);
+        self.min_val = self.min_val.min(other.min_val);
+        self.max_val = self.max_val.max(other.max_val);
+        self.sum_val += other.sum_val;
+
+        for (&idx, &cnt) in &other.pos_bins {
+            *self.pos_bins.entry(idx).or_insert(0) += cnt;
+        }
+        Self::collapse_if_needed(&mut self.pos_bins, self.max_bins);
+
+        for (&idx, &cnt) in &other.neg_bins {
+            *self.neg_bins.entry(idx).or_insert(0) += cnt;
+        }
+        Self::collapse_if_needed(&mut self.neg_bins, self.max_bins);
+        Ok(())
+    }
+
+    /// Estimates the `q`-quantile (`0.0 <= q <= 1.0`).
+    pub fn quantile(&self, q: f64) -> Result<Option<f64>, DDSketchError> {
+        if !q.is_finite() || !(0.0..=1.0).contains(&q) {
+            return Err(DDSketchError::InvalidQuantile);
+        }
+        if self.count == 0 {
+            return Ok(None);
+        }
+        if q == 0.0 {
+            return Ok(Some(self.min_val));
+        }
+        if q == 1.0 {
+            return Ok(Some(self.max_val));
+        }
+
+        let target_rank = ((q * ((self.count - 1) as f64)).round() as u64).min(self.count - 1);
+        let mut acc = 0u64;
+
+        // 1. Negative buckets in descending magnitude (most negative first!)
+        for (&idx, &cnt) in self.neg_bins.iter().rev() {
+            if acc + cnt > target_rank {
+                let est = -self.bucket_value(idx);
+                return Ok(Some(est.clamp(self.min_val, self.max_val)));
+            }
+            acc += cnt;
+        }
+
+        // 2. Zero bucket
+        if acc + self.zero_count > target_rank {
+            return Ok(Some(0.0f64.clamp(self.min_val, self.max_val)));
+        }
+        acc += self.zero_count;
+
+        // 3. Positive buckets in ascending magnitude
+        for (&idx, &cnt) in &self.pos_bins {
+            if acc + cnt > target_rank {
+                let est = self.bucket_value(idx);
+                return Ok(Some(est.clamp(self.min_val, self.max_val)));
+            }
+            acc += cnt;
+        }
+        Ok(Some(self.max_val))
+    }
+
+    pub fn p50(&self) -> Option<f64> { self.quantile(0.50).ok().flatten() }
+    pub fn p90(&self) -> Option<f64> { self.quantile(0.90).ok().flatten() }
+    pub fn p95(&self) -> Option<f64> { self.quantile(0.95).ok().flatten() }
+    pub fn p99(&self) -> Option<f64> { self.quantile(0.99).ok().flatten() }
+    pub fn p999(&self) -> Option<f64> { self.quantile(0.999).ok().flatten() }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + (self.pos_bins.len() + self.neg_bins.len()) * 12);
+        out.extend_from_slice(&DDS_MAGIC);
+        out.extend_from_slice(&self.alpha.to_le_bytes());
+        out.extend_from_slice(&(self.max_bins as u32).to_le_bytes());
+        out.extend_from_slice(&self.zero_count.to_le_bytes());
+        out.extend_from_slice(&self.count.to_le_bytes());
+        out.extend_from_slice(&self.min_val.to_le_bytes());
+        out.extend_from_slice(&self.max_val.to_le_bytes());
+        out.extend_from_slice(&self.sum_val.to_le_bytes());
+        out.extend_from_slice(&(self.pos_bins.len() as u32).to_le_bytes());
+        for (&k, &v) in &self.pos_bins {
+            out.extend_from_slice(&k.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.neg_bins.len() as u32).to_le_bytes());
+        for (&k, &v) in &self.neg_bins {
+            out.extend_from_slice(&k.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, DDSketchError> {
+        if bytes.len() < 64 || bytes[0..4] != DDS_MAGIC {
+            return Err(DDSketchError::MalformedWireBytes);
+        }
+        let alpha = f64::from_le_bytes(bytes[4..12].try_into().unwrap());
+        let max_bins = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let mut sk = Self::new(alpha, max_bins)?;
+        sk.zero_count = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        sk.count = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        sk.min_val = f64::from_le_bytes(bytes[32..40].try_into().unwrap());
+        sk.max_val = f64::from_le_bytes(bytes[40..48].try_into().unwrap());
+        sk.sum_val = f64::from_le_bytes(bytes[48..56].try_into().unwrap());
+
+        let n_pos = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
+        let mut off = 60usize;
+        if off.checked_add(n_pos * 12).map_or(true, |e| e + 4 > bytes.len()) {
+            return Err(DDSketchError::MalformedWireBytes);
+        }
+        for _ in 0..n_pos {
+            let k = i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+            let v = u64::from_le_bytes(bytes[off + 4..off + 12].try_into().unwrap());
+            sk.pos_bins.insert(k, v);
+            off += 12;
+        }
+        let n_neg = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if off.checked_add(n_neg * 12) != Some(bytes.len()) {
+            return Err(DDSketchError::MalformedWireBytes);
+        }
+        for _ in 0..n_neg {
+            let k = i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+            let v = u64::from_le_bytes(bytes[off + 4..off + 12].try_into().unwrap());
+            sk.neg_bins.insert(k, v);
+            off += 12;
+        }
+        Ok(sk)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provable_one_percent_relative_error_bound_across_six_orders_of_magnitude() {
+        let alpha = 0.01;
+        let mut sk = DDSketch::new(alpha, 4096).unwrap();
+        let mut exact = Vec::with_capacity(5_000);
+        for i in 1..=5_000u64 {
+            // Spans 1e-2 up to 2.5e5 (over 7 orders of magnitude!)
+            let v = ((i * i) as f64) * 0.01;
+            sk.insert(v).unwrap();
+            exact.push(v);
+        }
+        exact.sort_by(|a, b| a.partial_cmp(b).unwrap());
+
+        for &q in &[0.10, 0.25, 0.50, 0.90, 0.95, 0.99, 0.999] {
+            let est = sk.quantile(q).unwrap().unwrap();
+            let idx = ((q * ((exact.len() - 1) as f64)).round()) as usize;
+            let truth = exact[idx];
+            let rel_err = (est - truth).abs() / truth;
+            assert!(rel_err <= alpha + 1e-9, "q={q} truth={truth} est={est} rel_err={rel_err}");
+        }
+    }
+
+    #[test]
+    fn negative_zero_and_positive_mixed_distribution_quantiles() {
+        let mut sk = DDSketch::new(0.01, 512).unwrap();
+        for i in -500..=500i32 {
+            sk.insert(i as f64).unwrap();
+        }
+        assert_eq!(sk.count(), 1_001);
+        assert_eq!(sk.min(), Some(-500.0));
+        assert_eq!(sk.max(), Some(500.0));
+        assert!(sk.p50().unwrap().abs() < 1e-6);
+        assert!((sk.quantile(0.10).unwrap().unwrap() - (-400.0)).abs() <= 4.5);
+        assert!((sk.p90().unwrap() - 400.0).abs() <= 4.5);
+    }
+
+    #[test]
+    fn distributed_shard_merge_equals_single_stream_sketch() {
+        let mut s1 = DDSketch::new(0.005, 2048).unwrap();
+        let mut s2 = DDSketch::new(0.005, 2048).unwrap();
+        let mut combined_ref = DDSketch::new(0.005, 2048).unwrap();
+
+        for i in 1..=1_000 {
+            let v1 = (i as f64) * 1.5;
+            let v2 = (i as f64) * 12.0;
+            s1.insert(v1).unwrap();
+            s2.insert(v2).unwrap();
+            combined_ref.insert(v1).unwrap();
+            combined_ref.insert(v2).unwrap();
+        }
+        s1.merge(&s2).unwrap();
+        assert_eq!(s1.count(), combined_ref.count());
+        assert!((s1.p99().unwrap() - combined_ref.p99().unwrap()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn max_bins_collapsing_bounds_memory_while_preserving_upper_tail_p99() {
+        let mut sk = DDSketch::new(0.01, 32).unwrap(); // tight 32-bin cap!
+        for i in 1..=2_000 {
+            sk.insert(i as f64).unwrap();
+        }
+        assert!(sk.pos_bins.len() <= 32);
+        // Upper tail p99 (~1980) must STILL satisfy 1% relative accuracy despite low-bin collapsing!
+        let p99 = sk.p99().unwrap();
+        assert!((p99 - 1980.0).abs() / 1980.0 <= 0.011);
+    }
+
+    #[test]
+    fn wire_binary_serialization_roundtrip() {
+        let mut sk = DDSketch::new(0.02, 256).unwrap();
+        for &v in &[-100.0, -5.0, 0.0, 0.0, 12.5, 999.0] {
+            sk.insert(v).unwrap();
+        }
+        let bytes = sk.to_bytes();
+        let back = DDSketch::from_bytes(&bytes).unwrap();
+        assert_eq!(back.count(), sk.count());
+        assert_eq!(back.p50(), sk.p50());
+        assert_eq!(back.p95(), sk.p95());
+    }
+
+    #[test]
+    fn rejects_nan_infinity_bad_alpha_invalid_quantiles_and_corrupt_wire() {
+        assert_eq!(DDSketch::new(0.0, 128).unwrap_err(), DDSketchError::InvalidRelativeAccuracy);
+        assert_eq!(DDSketch::new(1.0, 128).unwrap_err(), DDSketchError::InvalidRelativeAccuracy);
+        assert_eq!(DDSketch::new(0.01, 4).unwrap_err(), DDSketchError::InvalidMaxBins);
+
+        let mut sk = DDSketch::new(0.01, 128).unwrap();
+        assert_eq!(sk.insert(f64::NAN), Err(DDSketchError::NonFiniteSample));
+        assert_eq!(sk.insert(f64::INFINITY), Err(DDSketchError::NonFiniteSample));
+        assert_eq!(sk.quantile(1.5), Err(DDSketchError::InvalidQuantile));
+        assert_eq!(DDSketch::from_bytes(b"BAD!"), Err(DDSketchError::MalformedWireBytes));
+    }
+}
